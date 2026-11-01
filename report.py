@@ -541,7 +541,14 @@ def layer_description(layer_name: str) -> str:
     return ""
 
 
-def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id="social"):
+def build_map(
+    frame,
+    schools_gdf,
+    kindergartens_gdf=None,
+    scope="social",
+    map_id="social",
+    buildings_gdf=None,
+):
     def legend_card(layer_name, content, visible):
         return _legend_card(
             layer_name, content, visible, map_id, layer_description(layer_name)
@@ -560,9 +567,35 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
     map_object = folium.Map(
         location=center,
         zoom_start=11,
-        tiles="OpenStreetMap",
+        tiles=None,
         control_scale=True,
     )
+    basemap_attr = (
+        'Tiles &copy; <a href="https://www.esri.com/">Esri</a> '
+        "&mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors"
+    )
+    for name, service in [
+        (
+            "Esri Dark Gray Base",
+            "Canvas/World_Dark_Gray_Base",
+        ),
+        (
+            "Esri Dark Gray Reference",
+            "Canvas/World_Dark_Gray_Reference",
+        ),
+    ]:
+        folium.TileLayer(
+            tiles=(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/"
+                f"{service}/MapServer/tile/{{z}}/{{y}}/{{x}}"
+            ),
+            attr=basemap_attr,
+            name=name,
+            max_zoom=20,
+            max_native_zoom=20,
+            detect_retina=True,
+            control=False,
+        ).add_to(map_object)
 
     boundary_path = PROCESSED_DIR / "boundary.geojson"
     if boundary_path.exists():
@@ -572,7 +605,7 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
             name="Граница территории",
             style_function=lambda feature: {
                 "fillColor": "none",
-                "color": "#1f4e79",
+                "color": "#9fd3f2",
                 "weight": 2.5,
                 "fillOpacity": 0.0,
             },
@@ -648,36 +681,29 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
     ):
         colormap = LinearColormap(colors=colors, vmin=minimum, vmax=maximum)
         tooltip_field = tooltip_field or field
+        no_data_style = {
+            "fillColor": "#000000",
+            "color": "#7b8b9a",
+            "weight": 0.5,
+            "opacity": 0.55,
+            "fillOpacity": 0.0,
+        }
 
         def style_function(feature):
             value = feature["properties"].get(field)
             if value is None:
-                return {
-                    "fillColor": "#d9d9d9",
-                    "color": "#666666",
-                    "weight": 0.4,
-                    "fillOpacity": 0.6,
-                }
+                return no_data_style
             try:
                 numeric_value = float(value)
             except (TypeError, ValueError):
-                return {
-                    "fillColor": "#d9d9d9",
-                    "color": "#666666",
-                    "weight": 0.4,
-                    "fillOpacity": 0.6,
-                }
+                return no_data_style
             if math.isnan(numeric_value) or math.isinf(numeric_value):
-                return {
-                    "fillColor": "#d9d9d9",
-                    "color": "#666666",
-                    "weight": 0.4,
-                    "fillOpacity": 0.6,
-                }
+                return no_data_style
             return {
                 "fillColor": colormap(numeric_value),
-                "color": "#666666",
-                "weight": 0.4,
+                "color": "#9fb3c8",
+                "weight": 0.5,
+                "opacity": 0.75,
                 "fillOpacity": 0.78,
             }
 
@@ -687,8 +713,8 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
             show=show,
             style_function=style_function,
             highlight_function=lambda feature: {
-                "weight": 1.6,
-                "color": "#111111",
+                "weight": 1.8,
+                "color": "#9fd3f2",
                 "fillOpacity": 0.9,
             },
             tooltip=folium.GeoJsonTooltip(
@@ -1109,11 +1135,13 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
             if value is None or str(value).strip() == "":
                 value = "нет данных"
             color = colors_by_value.get(value, "#d9d9d9")
+            no_data = value == "нет данных"
             return {
                 "fillColor": color,
-                "color": "#666666",
-                "weight": 0.4,
-                "fillOpacity": 0.78,
+                "color": "#7b8b9a" if no_data else "#9fb3c8",
+                "weight": 0.5,
+                "opacity": 0.55 if no_data else 0.75,
+                "fillOpacity": 0.0 if no_data else 0.78,
             }
 
         layer = folium.GeoJson(
@@ -1122,8 +1150,8 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
             show=show,
             style_function=style_function,
             highlight_function=lambda feature: {
-                "weight": 1.6,
-                "color": "#111111",
+                "weight": 1.8,
+                "color": "#9fd3f2",
                 "fillOpacity": 0.9,
             },
             tooltip=folium.GeoJsonTooltip(
@@ -1200,6 +1228,44 @@ def build_map(frame, schools_gdf, kindergartens_gdf=None, scope="social", map_id
                 ).add_to(kindergartens_group)
         kindergartens_group.add_to(map_object)
 
+    if buildings_gdf is not None and len(buildings_gdf):
+        folium.map.CustomPane(
+            "buildings_overlay", z_index=450, pointer_events=False
+        ).add_to(map_object)
+        buildings = buildings_gdf.to_crs(4326)
+        buildings = buildings[
+            buildings.geometry.notna() & ~buildings.geometry.is_empty
+        ].copy()
+        living_column = "Is_living" if "Is_living" in buildings.columns else "is_living"
+        if living_column not in buildings.columns:
+            buildings[living_column] = 0
+        buildings = buildings[[living_column, "geometry"]].rename(
+            columns={living_column: "is_living"}
+        )
+
+        def building_style(feature):
+            try:
+                living = float(feature["properties"].get("is_living")) > 0
+            except (TypeError, ValueError):
+                living = False
+            return {
+                "interactive": False,
+                "pane": "buildings_overlay",
+                "color": "#ffffff",
+                "weight": 1.0,
+                "opacity": 1.0,
+                "fillColor": "#ffffff",
+                "fillOpacity": 1.0 if living else 0.0,
+            }
+
+        folium.GeoJson(
+            buildings,
+            name="Здания",
+            control=False,
+            show=True,
+            style_function=building_style,
+        ).add_to(map_object)
+
     folium.LayerControl(collapsed=False).add_to(map_object)
 
     map_object.fit_bounds([[min_y, min_x], [max_y, max_x]])
@@ -1256,14 +1322,34 @@ def main():
     if kindergartens_path.exists():
         kindergartens_gdf = gpd.read_file(kindergartens_path)
 
+    buildings_gdf = None
+    buildings_path = PROCESSED_DIR / "buildings.geojson"
+    if buildings_path.exists():
+        buildings_gdf = gpd.read_file(buildings_path)
+
     social_map_html, social_legends_html = build_map(
-        frame, schools_gdf, kindergartens_gdf, scope="social", map_id="social"
+        frame,
+        schools_gdf,
+        kindergartens_gdf,
+        scope="social",
+        map_id="social",
+        buildings_gdf=buildings_gdf,
     )
     consumer_map_html, consumer_legends_html = build_map(
-        frame, None, None, scope="consumer", map_id="consumer"
+        frame,
+        None,
+        None,
+        scope="consumer",
+        map_id="consumer",
+        buildings_gdf=buildings_gdf,
     )
     common_map_html, common_legends_html = build_map(
-        frame, None, None, scope="common", map_id="common"
+        frame,
+        None,
+        None,
+        scope="common",
+        map_id="common",
+        buildings_gdf=buildings_gdf,
     )
     charts_html = make_charts(frame)
 
@@ -1730,7 +1816,7 @@ def main():
   <li>Готовые векторные слои «Ивангородское городское поселение»: blocks, building, landuse, roads, railways, river, water и папка «сервисы».</li>
   <li>BlocksNet 1.0.0a9 и пример <code>examples/pipeline.ipynb</code>: https://github.com/aimclub/blocksnet</li>
   <li>IduEdu 0.4.1 для матрицы доступности: https://github.com/DDonnyy/IduEdu</li>
-  <li>Подложка карты — OpenStreetMap, © OpenStreetMap contributors, ODbL 1.0: https://www.openstreetmap.org/copyright</li>
+  <li>Подложка карты — Esri World Dark Gray Canvas, © Esri, HERE, Garmin и © OpenStreetMap contributors: https://www.esri.com/</li>
   <li>Дашборд собран из сохранённых файлов <code>results/</code> и <code>data/processed/</code>.</li>
 </ul>
 """
@@ -2192,7 +2278,7 @@ document.addEventListener("DOMContentLoaded", function () {
         units=units_table,
         limitations=limitations_html,
         validation=validation_table,
-        footer=f"Собрано {generated}. Подложка карты: OpenStreetMap, ODbL 1.0.",
+        footer=f"Собрано {generated}. Подложка карты: Esri World Dark Gray Canvas, © Esri, HERE, Garmin, © OpenStreetMap contributors.",
     )
     OUTPUT_PATH.write_text(page, encoding="utf-8")
     print(f"Дашборд сохранён: {OUTPUT_PATH}")
