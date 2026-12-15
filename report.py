@@ -214,123 +214,338 @@ def chart_card(title, image_base64, note=""):
     )
 
 
-def make_charts(frame):
+def _lighten(color, amount=0.55):
+    rgb = np.array(matplotlib.colors.to_rgb(color), dtype=float)
+    return tuple(rgb + (1.0 - rgb) * amount)
+
+
+def make_comparison_charts(before_frame, after_frame):
     charts = []
 
-    area = pd.to_numeric(frame.get("area_accessibility"), errors="coerce").dropna()
-    if len(area):
+    area_before = pd.to_numeric(
+        before_frame.get("area_accessibility"), errors="coerce"
+    ).dropna()
+    area_after = pd.to_numeric(
+        after_frame.get("area_accessibility"), errors="coerce"
+    ).dropna()
+    if len(area_before) and len(area_after):
+        bins = np.histogram_bin_edges(
+            pd.concat([area_before, area_after], ignore_index=True), bins=20
+        )
         fig, ax = plt.subplots(figsize=(6, 3.6))
-        ax.hist(area, bins=20, color="#4c78a8", edgecolor="white")
+        ax.hist(
+            [area_before, area_after],
+            bins=bins,
+            color=[_lighten("#4c78a8"), "#4c78a8"],
+            edgecolor="white",
+            label=["До", "После"],
+        )
         ax.set_xlabel("минуты")
         ax.set_ylabel("кварталов")
         ax.set_title("Зональная доступность")
-        charts.append(chart_card("Зональная доступность", fig_to_base64(fig), "Чем меньше, тем ближе квартал ко всей территории."))
+        ax.legend(frameon=False, fontsize=8)
+        charts.append(chart_card("Зональная доступность", fig_to_base64(fig), "Светлые столбцы — До, насыщенные — После."))
 
-    land = frame.copy()
-    land["land_use"] = land["land_use"].fillna("не назначено")
-    if "population" in land.columns:
-        summary = (
-            land.groupby("land_use", dropna=False)
-            .agg(population=("population", "sum"))
-            .sort_values("population")
-        )
-        summary = summary[summary["population"] > 0]
-        if len(summary):
+    def land_population(frame):
+        if "land_use" not in frame.columns or "population" not in frame.columns:
+            return pd.Series(dtype=float)
+        land = frame[["land_use", "population"]].copy()
+        land["land_use"] = land["land_use"].fillna("не назначено")
+        land["population"] = pd.to_numeric(land["population"], errors="coerce").fillna(0)
+        return land.groupby("land_use", dropna=False)["population"].sum()
+
+    population_before = land_population(before_frame)
+    population_after = land_population(after_frame)
+    if len(population_before) and len(population_after):
+        index = population_before.index.union(population_after.index)
+        population_before = population_before.reindex(index).fillna(0)
+        population_after = population_after.reindex(index).fillna(0)
+        totals = population_before + population_after
+        index = totals[totals > 0].sort_values().index
+        if len(index):
+            y = np.arange(len(index))
+            height = 0.38
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.barh(summary.index, summary["population"], color="#f58518")
+            ax.barh(
+                y - height / 2,
+                population_before.loc[index],
+                height=height,
+                color=_lighten("#f58518"),
+                label="До",
+            )
+            ax.barh(
+                y + height / 2,
+                population_after.loc[index],
+                height=height,
+                color="#f58518",
+                label="После",
+            )
+            ax.set_yticks(y)
+            ax.set_yticklabels(index)
             ax.set_xlabel("человек")
             ax.set_title("Население по землепользованию")
-            charts.append(chart_card("Население по землепользованию", fig_to_base64(fig), "Сумма атрибута population зданий в кварталах."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Население по землепользованию", fig_to_base64(fig), "Сумма атрибута population зданий в кварталах; светлые столбцы — До, насыщенные — После."))
 
-    if {"demand", "demand_within"}.issubset(frame.columns):
-        total = pd.to_numeric(frame["demand"], errors="coerce").fillna(0).sum()
-        within = pd.to_numeric(frame["demand_within"], errors="coerce").fillna(0).sum()
-        outside = max(total - within, 0)
-        if total > 0:
+    def demand_parts(frame, demand_column, within_column):
+        total = pd.to_numeric(frame.get(demand_column), errors="coerce").fillna(0).sum()
+        within = pd.to_numeric(frame.get(within_column), errors="coerce").fillna(0).sum()
+        return within, max(total - within, 0)
+
+    if {"demand", "demand_within"}.issubset(before_frame.columns) and {
+        "demand",
+        "demand_within",
+    }.issubset(after_frame.columns):
+        demand_before = demand_parts(before_frame, "demand", "demand_within")
+        demand_after = demand_parts(after_frame, "demand", "demand_within")
+        if sum(demand_before) + sum(demand_after) > 0:
+            x = np.arange(2)
+            width = 0.38
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.bar(["В 15 мин", "Не покрыто"], [within, outside], color=["#54a24b", "#e45756"])
+            ax.bar(
+                x - width / 2,
+                demand_before,
+                width,
+                color=_lighten("#54a24b"),
+                label="До",
+            )
+            ax.bar(
+                x + width / 2,
+                demand_after,
+                width,
+                color="#54a24b",
+                label="После",
+            )
+            ax.set_xticks(x)
+            ax.set_xticklabels(["В 15 мин", "Не покрыто"])
             ax.set_ylabel("мест")
             ax.set_title("Школьный спрос")
-            charts.append(chart_card("Школьный спрос", fig_to_base64(fig), "Сколько мест спроса покрыто в пределах 15 минут."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Школьный спрос", fig_to_base64(fig), "Сколько мест спроса покрыто в пределах 15 минут; светлые столбцы — До, насыщенные — После."))
 
-    if {"kindergarten_demand", "kindergarten_demand_within"}.issubset(frame.columns):
-        total = pd.to_numeric(frame["kindergarten_demand"], errors="coerce").fillna(0).sum()
-        within = pd.to_numeric(frame["kindergarten_demand_within"], errors="coerce").fillna(0).sum()
-        outside = max(total - within, 0)
-        if total > 0:
+    if {
+        "kindergarten_demand",
+        "kindergarten_demand_within",
+    }.issubset(before_frame.columns) and {
+        "kindergarten_demand",
+        "kindergarten_demand_within",
+    }.issubset(after_frame.columns):
+        demand_before = demand_parts(
+            before_frame, "kindergarten_demand", "kindergarten_demand_within"
+        )
+        demand_after = demand_parts(
+            after_frame, "kindergarten_demand", "kindergarten_demand_within"
+        )
+        if sum(demand_before) + sum(demand_after) > 0:
+            x = np.arange(2)
+            width = 0.38
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.bar(["В 7 мин", "Не покрыто"], [within, outside], color=["#54a24b", "#e45756"])
+            ax.bar(
+                x - width / 2,
+                demand_before,
+                width,
+                color=_lighten("#54a24b"),
+                label="До",
+            )
+            ax.bar(
+                x + width / 2,
+                demand_after,
+                width,
+                color="#54a24b",
+                label="После",
+            )
+            ax.set_xticks(x)
+            ax.set_xticklabels(["В 7 мин", "Не покрыто"])
             ax.set_ylabel("мест")
             ax.set_title("Спрос на детские сады")
-            charts.append(chart_card("Спрос на детские сады", fig_to_base64(fig), "Сколько мест спроса покрыто в пределах 7 минут."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Спрос на детские сады", fig_to_base64(fig), "Сколько мест спроса покрыто в пределах 7 минут; светлые столбцы — До, насыщенные — После."))
 
-    if "services_count" in frame.columns:
-        services = pd.to_numeric(frame["services_count"], errors="coerce").fillna(0)
-        if services.sum() > 0:
+    if "services_count" in before_frame.columns and "services_count" in after_frame.columns:
+        services_before = pd.to_numeric(
+            before_frame["services_count"], errors="coerce"
+        ).fillna(0)
+        services_after = pd.to_numeric(
+            after_frame["services_count"], errors="coerce"
+        ).fillna(0)
+        if services_before.sum() > 0 or services_after.sum() > 0:
+            bins = np.histogram_bin_edges(
+                pd.concat([services_before, services_after], ignore_index=True), bins=15
+            )
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.hist(services, bins=15, color="#72b7b2", edgecolor="white")
+            ax.hist(
+                [services_before, services_after],
+                bins=bins,
+                color=[_lighten("#72b7b2"), "#72b7b2"],
+                edgecolor="white",
+                label=["До", "После"],
+            )
             ax.set_xlabel("объектов на квартал")
             ax.set_ylabel("кварталов")
             ax.set_title("Распределение сервисов")
-            charts.append(chart_card("Распределение сервисов", fig_to_base64(fig), "Число объектов обслуживания в границах квартала."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Распределение сервисов", fig_to_base64(fig), "Число объектов обслуживания в границах квартала; светлые столбцы — До, насыщенные — После."))
 
-    if "shannon_diversity" in frame.columns:
-        diversity = pd.to_numeric(frame["shannon_diversity"], errors="coerce").dropna()
-        if len(diversity):
+    if "shannon_diversity" in before_frame.columns and "shannon_diversity" in after_frame.columns:
+        diversity_before = pd.to_numeric(
+            before_frame["shannon_diversity"], errors="coerce"
+        ).dropna()
+        diversity_after = pd.to_numeric(
+            after_frame["shannon_diversity"], errors="coerce"
+        ).dropna()
+        if len(diversity_before) and len(diversity_after):
+            bins = np.histogram_bin_edges(
+                pd.concat([diversity_before, diversity_after], ignore_index=True), bins=15
+            )
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.hist(diversity, bins=15, color="#b279a2", edgecolor="white")
+            ax.hist(
+                [diversity_before, diversity_after],
+                bins=bins,
+                color=[_lighten("#b279a2"), "#b279a2"],
+                edgecolor="white",
+                label=["До", "После"],
+            )
             ax.set_xlabel("индекс Шеннона")
             ax.set_ylabel("кварталов")
             ax.set_title("Разнообразие сервисов")
-            charts.append(chart_card("Разнообразие сервисов", fig_to_base64(fig), "Индекс Шеннона по типам объектов обслуживания."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Разнообразие сервисов", fig_to_base64(fig), "Индекс Шеннона по типам объектов обслуживания; светлые столбцы — До, насыщенные — После."))
 
-    if "spacematrix_morphotype" in frame.columns:
-        morph = (
-            frame["spacematrix_morphotype"]
-            .fillna("нет данных")
-            .value_counts()
-            .head(8)
-            .sort_values()
-        )
-        if len(morph):
+    def morphotype_counts(frame):
+        if "spacematrix_morphotype" not in frame.columns:
+            return pd.Series(dtype=float)
+        return frame["spacematrix_morphotype"].fillna("нет данных").value_counts()
+
+    morph_before = morphotype_counts(before_frame)
+    morph_after = morphotype_counts(after_frame)
+    if len(morph_before) and len(morph_after):
+        combined = morph_before.add(morph_after, fill_value=0)
+        index = combined.sort_values(ascending=False).head(8).sort_values().index
+        if len(index):
+            y = np.arange(len(index))
+            height = 0.38
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.barh(morph.index, morph.values, color="#72b7b2")
+            ax.barh(
+                y - height / 2,
+                morph_before.reindex(index).fillna(0),
+                height=height,
+                color=_lighten("#72b7b2"),
+                label="До",
+            )
+            ax.barh(
+                y + height / 2,
+                morph_after.reindex(index).fillna(0),
+                height=height,
+                color="#72b7b2",
+                label="После",
+            )
+            ax.set_yticks(y)
+            ax.set_yticklabels(index)
             ax.set_xlabel("кварталов")
             ax.set_title("Морфотипы Spacematrix")
-            charts.append(chart_card("Морфотипы Spacematrix", fig_to_base64(fig), "Модельные классы BlocksNet, а не официальная типология."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Морфотипы Spacematrix", fig_to_base64(fig), "Модельные классы BlocksNet, а не официальная типология; светлые столбцы — До, насыщенные — После."))
 
-    if {"fsi", "gsi"}.issubset(frame.columns):
-        plot_data = frame[["fsi", "gsi"]].apply(pd.to_numeric, errors="coerce").dropna()
-        if len(plot_data):
+    if {"fsi", "gsi"}.issubset(before_frame.columns) and {
+        "fsi",
+        "gsi",
+    }.issubset(after_frame.columns):
+        density_before = before_frame[["fsi", "gsi"]].apply(
+            pd.to_numeric, errors="coerce"
+        ).dropna()
+        density_after = after_frame[["fsi", "gsi"]].apply(
+            pd.to_numeric, errors="coerce"
+        ).dropna()
+        if len(density_before) and len(density_after):
             fig, ax = plt.subplots(figsize=(6, 3.6))
-            ax.scatter(plot_data["fsi"], plot_data["gsi"], s=22, alpha=0.7, color="#e45756")
+            ax.scatter(
+                density_before["fsi"],
+                density_before["gsi"],
+                s=22,
+                alpha=0.85,
+                color=_lighten("#e45756"),
+                edgecolors="none",
+                label="До",
+            )
+            ax.scatter(
+                density_after["fsi"],
+                density_after["gsi"],
+                s=26,
+                alpha=0.9,
+                color="#e45756",
+                edgecolors="none",
+                label="После",
+            )
             ax.set_xlabel("FSI")
             ax.set_ylabel("GSI")
             ax.set_title("Плотность застройки")
-            charts.append(chart_card("Плотность застройки", fig_to_base64(fig), "FSI — интенсивность, GSI — застроенность участка."))
+            ax.legend(frameon=False, fontsize=8)
+            charts.append(chart_card("Плотность застройки", fig_to_base64(fig), "FSI — интенсивность, GSI — застроенность участка; светлые точки — До, насыщенные — После."))
 
-    group_summary_path = RESULTS_DIR / "service_group_summary.csv"
-    if group_summary_path.exists():
-        group_summary = pd.read_csv(group_summary_path)
-        group_summary = group_summary[
-            group_summary["service_sphere"].isin(["social", "consumer"])
+    def load_group_summary(results_dir):
+        path = Path(results_dir) / "service_group_summary.csv"
+        if not path.exists():
+            return pd.DataFrame()
+        summary = pd.read_csv(path)
+        summary = summary[
+            summary["service_sphere"].isin(["social", "consumer"])
         ].copy()
-        if len(group_summary):
-            group_summary["label"] = group_summary["service_group"]
-            group_summary = group_summary.sort_values("median_nearest_min")
-            colors = [
-                "#2f6f9f" if sphere == "social" else "#f58518"
-                for sphere in group_summary["service_sphere"]
+        if not len(summary):
+            return summary
+        summary["median_nearest_min"] = pd.to_numeric(
+            summary["median_nearest_min"], errors="coerce"
+        )
+        return summary.set_index("service_group")
+
+    groups_before = load_group_summary(SCENARIO_DIRS["before"][0])
+    groups_after = load_group_summary(SCENARIO_DIRS["after"][0])
+    if len(groups_before) and len(groups_after) and "median_nearest_min" in groups_before.columns and "median_nearest_min" in groups_after.columns:
+        index = groups_before.index.union(groups_after.index)
+        values_before = groups_before["median_nearest_min"].reindex(index)
+        values_after = groups_after["median_nearest_min"].reindex(index)
+        valid = values_before.notna() | values_after.notna()
+        index = index[valid]
+        if len(index):
+            totals = values_before.fillna(0) + values_after.fillna(0)
+            index = totals.reindex(index).sort_values().index
+            spheres = groups_after["service_sphere"].reindex(index)
+            spheres = spheres.fillna(groups_before["service_sphere"].reindex(index))
+            spheres = spheres.fillna("social")
+            before_colors = [
+                _lighten("#2f6f9f" if sphere == "social" else "#f58518")
+                for sphere in spheres
             ]
+            after_colors = [
+                "#2f6f9f" if sphere == "social" else "#f58518"
+                for sphere in spheres
+            ]
+            y = np.arange(len(index))
+            height = 0.38
             fig, ax = plt.subplots(figsize=(6, 4.2))
-            ax.barh(group_summary["label"], group_summary["median_nearest_min"], color=colors)
+            ax.barh(
+                y - height / 2,
+                values_before.reindex(index).fillna(0),
+                height=height,
+                color=before_colors,
+                label="До",
+            )
+            ax.barh(
+                y + height / 2,
+                values_after.reindex(index).fillna(0),
+                height=height,
+                color=after_colors,
+                label="После",
+            )
+            ax.set_yticks(y)
+            ax.set_yticklabels(index)
             ax.set_xlabel("минуты")
             ax.set_title("Медианная доступность по группам")
+            ax.legend(frameon=False, fontsize=8)
             charts.append(
                 chart_card(
                     "Доступность сервисов по группам",
                     fig_to_base64(fig),
-                    "Медиана времени до ближайшего объекта группы по кварталам; синий — социальная сфера, оранжевый — коммерческая.",
+                    "Медиана времени до ближайшего объекта группы по кварталам; синий — социальная сфера, оранжевый — коммерческая; светлые столбцы — До, насыщенные — После.",
                 )
             )
 
@@ -1806,8 +2021,6 @@ def render_scenario(
         processed_dir=processed_dir,
     )
     median_script = median_control_script(median_meta, f"common-{scenario}")
-    charts_html = make_charts(frame)
-
     population = pd.to_numeric(frame.get("population"), errors="coerce").fillna(0).sum()
     capacity = pd.to_numeric(frame.get("capacity"), errors="coerce").fillna(0).sum()
     kindergarten_capacity = pd.to_numeric(
@@ -2366,7 +2579,7 @@ def _kpi_pairs_html(before_items, after_items) -> str:
     return "\n".join(cards)
 
 
-def build_page(before: dict, after: dict):
+def build_page(before: dict, after: dict, charts_html: str):
     kpi_html = _kpi_pairs_html(before["kpi_items"], after["kpi_items"])
 
     map_social = scenario_switch("social") + scenario_panels(
@@ -2379,7 +2592,7 @@ def build_page(before: dict, after: dict):
         _map_block("common", before), _map_block("common", after)
     )
 
-    charts = scenario_panels(before["charts_html"], after["charts_html"])
+    charts = f'<div class="charts">{charts_html}</div>' if charts_html else ""
     table = scenario_panels(before["full_table"], after["full_table"])
     provision_table = scenario_panels(
         before["provision_table"], after["provision_table"]
@@ -2516,12 +2729,18 @@ h3 { margin-bottom: 6px; }
 .hint { color: var(--muted); font-size: 13px; }
 .charts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
 }
 .chart { margin: 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #fbfdff; }
 .chart img { width: 100%; height: auto; }
 .chart figcaption { color: var(--muted); font-size: 12px; margin-top: 6px; }
+@media (max-width: 1100px) {
+  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 700px) {
+  .charts { grid-template-columns: 1fr; }
+}
 .legend-grid {
   display: flex;
   flex-direction: column;
@@ -2661,6 +2880,7 @@ code { background: #eef2f6; padding: 1px 4px; border-radius: 4px; }
   </section>
   <section>
     <h2>Графики</h2>
+    <p class="hint">В каждом графике светлые столбцы — «До», насыщенные — «После».</p>
     $charts
   </section>
   <section class="table-section">
@@ -2899,13 +3119,14 @@ def main():
     median_before, median_after = merge_median_meta(
         median_mode_meta(before_frame), median_mode_meta(after_frame)
     )
+    charts_html = make_comparison_charts(before_frame, after_frame)
     before = render_scenario(
         "before", scale_frame=combined, median_meta_override=median_before
     )
     after = render_scenario(
         "after", scale_frame=combined, median_meta_override=median_after
     )
-    build_page(before, after)
+    build_page(before, after, charts_html)
 
 
 if __name__ == "__main__":
