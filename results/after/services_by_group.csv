@@ -1,0 +1,16 @@
+service_group,service_sphere,objects,capacity_sum
+общепит,consumer,24,0.0
+торговля,consumer,70,0.0
+транспорт,consumer,45,0.0
+туризм,consumer,11,0.0
+услуги,consumer,28,0.0
+инфраструктура,other,51,0.0
+природа,other,31,0.0
+промышленность,other,5,0.0
+прочее,other,4,0.0
+специальное,other,20,0.0
+здравоохранение,social,33,0.0
+культура,social,24,0.0
+образование,social,29,3220.0
+рекреация,social,50,0.0
+социальная сфера,social,1,56.0

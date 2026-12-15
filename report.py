@@ -5,6 +5,7 @@ import html
 import io
 import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
 from string import Template
 
@@ -23,6 +24,33 @@ ROOT = Path(__file__).resolve().parent
 PROCESSED_DIR = ROOT / "data" / "processed"
 RESULTS_DIR = ROOT / "results"
 OUTPUT_PATH = ROOT / "dashboard.html"
+
+SCENARIO_LABELS = {"before": "До", "after": "После"}
+SCENARIO_ORDER = ("before", "after")
+SCENARIO_DIRS = {
+    "before": (RESULTS_DIR, PROCESSED_DIR),
+    "after": (RESULTS_DIR / "after", PROCESSED_DIR / "after"),
+}
+
+
+def scenario_available(scenario: str) -> bool:
+    results_dir, processed_dir = SCENARIO_DIRS[scenario]
+    return (
+        (results_dir / "blocks_metrics.geojson").exists()
+        and (processed_dir / "boundary.geojson").exists()
+    )
+
+
+@contextmanager
+def use_scenario_dirs(scenario: str):
+    global PROCESSED_DIR, RESULTS_DIR
+    results_dir, processed_dir = SCENARIO_DIRS[scenario]
+    previous = (PROCESSED_DIR, RESULTS_DIR)
+    PROCESSED_DIR, RESULTS_DIR = processed_dir, results_dir
+    try:
+        yield results_dir, processed_dir
+    finally:
+        PROCESSED_DIR, RESULTS_DIR = previous
 
 
 def read_csv_index(path):
@@ -43,15 +71,17 @@ def with_block_index(frame):
     return frame
 
 
-def load_metrics():
-    base = gpd.read_file(RESULTS_DIR / "blocks_metrics.geojson")
+def load_metrics(results_dir=None, processed_dir=None):
+    results_dir = Path(results_dir) if results_dir is not None else RESULTS_DIR
+    processed_dir = Path(processed_dir) if processed_dir is not None else PROCESSED_DIR
+    base = gpd.read_file(results_dir / "blocks_metrics.geojson")
     base = with_block_index(base)
 
-    density = read_csv_index(RESULTS_DIR / "density.csv")
-    spacematrix = read_csv_index(RESULTS_DIR / "spacematrix.csv")
-    provision = read_csv_index(RESULTS_DIR / "provision_school.csv")
-    buildings = with_block_index(gpd.read_file(PROCESSED_DIR / "buildings_blocks.geojson"))
-    schools = with_block_index(gpd.read_file(PROCESSED_DIR / "schools_blocks.geojson"))
+    density = read_csv_index(results_dir / "density.csv")
+    spacematrix = read_csv_index(results_dir / "spacematrix.csv")
+    provision = read_csv_index(results_dir / "provision_school.csv")
+    buildings = with_block_index(gpd.read_file(processed_dir / "buildings_blocks.geojson"))
+    schools = with_block_index(gpd.read_file(processed_dir / "schools_blocks.geojson"))
 
     for column in ["site_area"]:
         if column in density.columns:
@@ -307,13 +337,26 @@ def make_charts(frame):
     return "\n".join(charts)
 
 
-def gradient_legend(colors, minimum, maximum, label):
+def gradient_legend(colors, minimum, maximum, label, midpoint=None, midpoint_label=None):
     gradient = ",".join(colors)
+    midpoint_pct = None
+    if midpoint is not None and minimum < midpoint < maximum:
+        midpoint_pct = (midpoint - minimum) / (maximum - minimum) * 100
+        gradient = (
+            f"{colors[0]} 0%, {colors[1]} {midpoint_pct:.1f}%, {colors[2]} 100%"
+        )
+    midpoint_html = (
+        f'<span class="legend-mid" style="left:{midpoint_pct:.1f}%">'
+        f'{html.escape(str(midpoint_label if midpoint_label is not None else midpoint))}'
+        "</span>"
+        if midpoint_pct is not None
+        else ""
+    )
     return (
         '<div class="legend">'
         f'<div class="legend-title">{html.escape(label)}</div>'
         f'<div class="gradient" style="background: linear-gradient(to right, {gradient});"></div>'
-        f'<div class="legend-range"><span>{fmt(minimum)}</span><span>{fmt(maximum)}</span></div>'
+        f'<div class="legend-range"><span>{fmt(minimum)}</span>{midpoint_html}<span>{fmt(maximum)}</span></div>'
         "</div>"
     )
 
@@ -346,6 +389,232 @@ def _legend_card(layer_name, content, visible, map_id="map", description=""):
     )
 
 
+ACCESS_BREAK_MIN = 15
+ACCESS_BREAK_LABEL = "15 мин"
+MEDIAN_COLORS = ["#1a9850", "#fee08b", "#d73027"]
+MEDIAN_MODES = [
+    ("walk", "median_accessibility", "Пешеходный"),
+    ("drive", "median_accessibility_drive", "Автомобильный"),
+    ("intermodal", "median_accessibility_intermodal", "Интермодальный"),
+]
+
+
+def median_mode_meta(frame):
+    meta = {}
+    for mode, field, label in MEDIAN_MODES:
+        if field not in frame.columns:
+            continue
+        values = (
+            pd.to_numeric(frame[field], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+        )
+        if not len(values):
+            continue
+        minimum = float(values.min())
+        maximum = float(values.max())
+        if maximum <= minimum:
+            maximum = minimum + 1.0
+        midpoint_pct = None
+        if minimum < ACCESS_BREAK_MIN < maximum:
+            midpoint_pct = (ACCESS_BREAK_MIN - minimum) / (maximum - minimum) * 100
+            gradient = (
+                f"linear-gradient(to right, {MEDIAN_COLORS[0]} 0%, "
+                f"{MEDIAN_COLORS[1]} {midpoint_pct:.1f}%, {MEDIAN_COLORS[2]} 100%)"
+            )
+        else:
+            gradient = (
+                f"linear-gradient(to right, {MEDIAN_COLORS[0]}, "
+                f"{MEDIAN_COLORS[1]}, {MEDIAN_COLORS[2]})"
+            )
+        meta[mode] = {
+            "mode": mode,
+            "field": field,
+            "label": label,
+            "min": minimum,
+            "max": maximum,
+            "mid_pct": midpoint_pct,
+            "gradient": gradient,
+        }
+    return meta
+
+
+def _median_gradient(minimum, maximum):
+    if minimum < ACCESS_BREAK_MIN < maximum:
+        midpoint_pct = (ACCESS_BREAK_MIN - minimum) / (maximum - minimum) * 100
+        gradient = (
+            f"linear-gradient(to right, {MEDIAN_COLORS[0]} 0%, "
+            f"{MEDIAN_COLORS[1]} {midpoint_pct:.1f}%, {MEDIAN_COLORS[2]} 100%)"
+        )
+    else:
+        midpoint_pct = None
+        gradient = (
+            f"linear-gradient(to right, {MEDIAN_COLORS[0]}, "
+            f"{MEDIAN_COLORS[1]}, {MEDIAN_COLORS[2]})"
+        )
+    return midpoint_pct, gradient
+
+
+def merge_median_meta(before_meta, after_meta):
+    shared = {}
+    for mode in set(before_meta) & set(after_meta):
+        minimum = min(before_meta[mode]["min"], after_meta[mode]["min"])
+        maximum = max(before_meta[mode]["max"], after_meta[mode]["max"])
+        if maximum <= minimum:
+            maximum = minimum + 1.0
+        midpoint_pct, gradient = _median_gradient(minimum, maximum)
+        info = dict(before_meta[mode])
+        info.update(
+            min=minimum,
+            max=maximum,
+            mid_pct=midpoint_pct,
+            gradient=gradient,
+        )
+        shared[mode] = info
+    before_out = {
+        mode: dict(shared[mode]) if mode in shared else dict(info)
+        for mode, info in before_meta.items()
+    }
+    after_out = {
+        mode: dict(shared[mode]) if mode in shared else dict(info)
+        for mode, info in after_meta.items()
+    }
+    return before_out, after_out
+
+
+def scenario_panel(name: str, content: str) -> str:
+    hidden = " hidden" if name == "before" else ""
+    return (
+        f'<div class="scenario-panel" data-scenario-panel="{html.escape(name)}"{hidden}>'
+        f"{content}</div>"
+    )
+
+
+def scenario_panels(before_html: str, after_html: str) -> str:
+    return scenario_panel("before", before_html) + scenario_panel("after", after_html)
+
+
+def scenario_switch(marker: str, label: str = "Сценарий") -> str:
+    return (
+        '<div class="scenario-toolbar">'
+        f'<span class="scenario-label">{html.escape(label)}:</span>'
+        f'<div class="scenario-switch" data-scenario-switch="{html.escape(marker)}" role="group">'
+        '<button type="button" data-scenario="before">До</button>'
+        '<button type="button" data-scenario="after" class="active">После</button>'
+        "</div>"
+        "</div>"
+    )
+
+
+def median_control_card(meta, map_id="common"):
+    if not meta:
+        return ""
+    first = next(iter(meta.values()))
+    button_parts = []
+    for mode, info in meta.items():
+        active = ' class="active"' if mode == first["mode"] else ""
+        button_parts.append(
+            f'<button type="button" data-median-mode="{mode}"{active}>'
+            f'{html.escape(info["label"])}</button>'
+        )
+    buttons = "".join(button_parts)
+    if first["mid_pct"] is None:
+        mid_html = '<span class="legend-mid" data-median-mid style="display:none"></span>'
+    else:
+        mid_html = (
+            f'<span class="legend-mid" data-median-mid '
+            f'style="left:{first["mid_pct"]:.1f}%">15 мин</span>'
+        )
+    return (
+        f'<div class="legend-card" data-median-card="{html.escape(map_id)}" '
+        f'data-map="{html.escape(map_id)}" data-persistent="1">'
+        '<div class="legend">'
+        '<div class="legend-title">Медианная доступность (Median accessibility)</div>'
+        '<label class="median-toggle"><input type="checkbox" data-median-enabled> '
+        "Показать слой</label>"
+        f'<div class="mode-switch" data-median-modes>{buttons}</div>'
+        f'<div class="gradient" data-median-gradient style="background:{first["gradient"]};"></div>'
+        f'<div class="legend-range"><span data-median-min>{fmt(first["min"])}</span>'
+        f'{mid_html}<span data-median-max>{fmt(first["max"])}</span></div>'
+        "</div>"
+        '<p class="legend-note">Медианное время поездки от квартала до всех кварталов '
+        "по выбранному режиму. Меньше — лучше. Режим переключается кнопками, "
+        "слой включается чекбоксом.</p>"
+        "</div>"
+    )
+
+
+def median_control_script(meta, map_id="common"):
+    if not meta:
+        return ""
+    config = {
+        mode: {
+            "min": info["min"],
+            "max": info["max"],
+            "gradient": info["gradient"],
+            "midPct": info["mid_pct"],
+        }
+        for mode, info in meta.items()
+    }
+    first_mode = next(iter(meta))
+    script = """
+<script>
+(function () {
+  var config = __CONFIG__;
+  var mapId = __MAPID__;
+  var card = document.querySelector('[data-median-card="' + mapId + '"]');
+  var frame = document.getElementById("map-frame-" + mapId);
+  if (!card) { return; }
+  var enabledBox = card.querySelector('[data-median-enabled]');
+  var buttons = card.querySelectorAll('[data-median-mode]');
+  var gradientEl = card.querySelector('[data-median-gradient]');
+  var minEl = card.querySelector('[data-median-min]');
+  var maxEl = card.querySelector('[data-median-max]');
+  var midEl = card.querySelector('[data-median-mid]');
+  var current = __FIRST__;
+  function fmt(value) { return Number(value).toFixed(1); }
+  function send() {
+    if (!frame || !frame.contentWindow) { return; }
+    frame.contentWindow.postMessage(
+      {type: 'median-control', enabled: !!enabledBox.checked, mode: current},
+      '*'
+    );
+  }
+  function update(mode) {
+    current = mode;
+    var cfg = config[mode];
+    if (!cfg) { return; }
+    buttons.forEach(function (button) {
+      button.classList.toggle('active', button.dataset.medianMode === mode);
+    });
+    gradientEl.style.background = cfg.gradient;
+    minEl.textContent = fmt(cfg.min);
+    maxEl.textContent = fmt(cfg.max);
+    if (cfg.midPct === null || cfg.midPct === undefined) {
+      midEl.style.display = 'none';
+    } else {
+      midEl.style.display = '';
+      midEl.style.left = cfg.midPct + '%';
+      midEl.textContent = '15 мин';
+    }
+    send();
+  }
+  buttons.forEach(function (button) {
+    button.addEventListener('click', function () { update(button.dataset.medianMode); });
+  });
+  enabledBox.addEventListener('change', send);
+  if (frame) { frame.addEventListener('load', send); }
+  update(current);
+})();
+</script>
+"""
+    return (
+        script.replace("__CONFIG__", json.dumps(config, ensure_ascii=False))
+        .replace("__MAPID__", json.dumps(map_id))
+        .replace("__FIRST__", json.dumps(first_mode))
+    )
+
+
 SOCIAL_GROUP_LAYERS = [
     ("service_access_education_min", "Доступность: образование", "Образование, мин", ["#eff3ff", "#6baed6", "#08519c"]),
     ("service_access_healthcare_min", "Доступность: здравоохранение", "Здравоохранение, мин", ["#f7fcf5", "#74c476", "#00441b"]),
@@ -357,6 +626,7 @@ CONSUMER_GROUP_LAYERS = [
     ("service_access_retail_min", "Доступность: торговля", "Торговля, мин", ["#fff5eb", "#fd8d3c", "#7f2704"]),
     ("service_access_food_min", "Доступность: общепит", "Общепит, мин", ["#fef0d9", "#fc8d59", "#b30000"]),
     ("service_access_tourism_min", "Доступность: туризм", "Туризм, мин", ["#f7fcf0", "#7bccc4", "#084081"]),
+    ("service_access_attractions_min", "Доступность: достопримечательности", "Достопримечательности, мин", ["#f7f3e8", "#c9a227", "#5c3d00"]),
     ("service_access_household_services_min", "Доступность: услуги", "Бытовые услуги, мин", ["#f7fcfd", "#66c2a4", "#00441b"]),
     ("service_access_transport_min", "Доступность: транспорт", "Транспорт, мин", ["#f2f0f7", "#bcbddc", "#3f007d"]),
 ]
@@ -369,6 +639,7 @@ SERVICE_GROUP_LABELS = {
     "retail": "Торговля",
     "food": "Общепит",
     "tourism": "Туризм",
+    "attractions": "Достопримечательности",
     "household_services": "Услуги",
     "transport": "Транспорт",
     "infrastructure": "Инфраструктура",
@@ -478,6 +749,7 @@ LAYER_DESCRIPTIONS = {
     "Морфотипы Spacematrix": "Модельный тип застройки BlocksNet по плотности, этажности и смешанности. Это не официальная типология.",
     "Морфотипы Strelka": "Модельный морфотип Strelka, описывающий характер застройки квартала.",
     "Зональная доступность": "Среднее время пешком от квартала до всей территории, взвешенное по площади. Меньше — квартал ближе к остальным.",
+    "Медианная доступность": "Медианное время поездки от квартала до всех кварталов по матрице доступности. Рассчитывается отдельно для пешеходного, автомобильного и интермодального режимов.",
     "Население": "Сумма населения зданий в квартале по готовому атрибуту population.",
     "Спрос на школы": "Расчётная потребность в школьных местах: население квартала умножается на норматив.",
     "Плотность FSI": "Отношение площади этажей к площади квартала. Показывает, насколько интенсивно используется территория.",
@@ -493,6 +765,7 @@ LAYER_DESCRIPTIONS = {
     "Торговля": "Продуктовые магазины, супермаркеты, торговые центры, рынки, булочная, одежда, электроника и хозтовары.",
     "Общепит": "Кафе, бары и рестораны; булочная в текущей классификации отнесена к торговле.",
     "Туризм": "Гостиницы, хостелы и гостевые дома.",
+    "Доступность: достопримечательности": "Время пешком до ближайшего исторического объекта (памятника, достопримечательности), музея или религиозного объекта.",
     "Услуги": "Банки, парикмахерские, салоны красоты, почта, МФЦ, юристы и общественные центры.",
     "Транспорт": "Автобусные остановки, парковки, АЗС, железнодорожные станции и здания вокзалов.",
     "Инфраструктура": "Котельные, подстанции, водозаборы, очистные сооружения, вышки связи и инженерные объекты.",
@@ -548,14 +821,62 @@ def build_map(
     scope="social",
     map_id="social",
     buildings_gdf=None,
+    median_meta=None,
+    scale_frame=None,
+    processed_dir=None,
 ):
+    scale_source = scale_frame if scale_frame is not None else frame
+
     def legend_card(layer_name, content, visible):
         return _legend_card(
             layer_name, content, visible, map_id, layer_description(layer_name)
         )
 
     gdf = frame.to_crs(4326)
-    geojson_data = json.loads(gdf.to_json())
+    needed_fields = {
+        "block_id",
+        "land_use",
+        "population",
+        "area_accessibility",
+        "median_accessibility",
+        "median_accessibility_drive",
+        "median_accessibility_intermodal",
+        "fsi",
+        "gsi",
+        "l",
+        "mxi",
+        "osr",
+        "spacematrix_morphotype",
+        "strelka_morphotype",
+        "demand",
+        "capacity",
+        "kindergarten_capacity",
+        "provision_strong",
+        "provision_weak",
+        "kindergarten_provision_strong",
+        "kindergarten_provision_weak",
+        "services_social_count",
+        "services_social_density",
+        "services_social_diversity",
+        "service_access_social_min",
+        "social_service_count_15min",
+        "services_consumer_count",
+        "services_consumer_density",
+        "services_consumer_diversity",
+        "service_access_consumer_min",
+        "consumer_service_count_15min",
+    }
+    for field, *_ in SOCIAL_GROUP_LAYERS + CONSUMER_GROUP_LAYERS:
+        needed_fields.add(field)
+    if median_meta:
+        for info in median_meta.values():
+            needed_fields.add(info["field"])
+    map_fields = [
+        column
+        for column in gdf.columns
+        if column in needed_fields or column == "geometry"
+    ]
+    geojson_data = json.loads(gdf[map_fields].to_json())
     for feature in geojson_data["features"]:
         properties = feature.get("properties", {})
         for key, value in list(properties.items()):
@@ -597,7 +918,7 @@ def build_map(
             control=False,
         ).add_to(map_object)
 
-    boundary_path = PROCESSED_DIR / "boundary.geojson"
+    boundary_path = (Path(processed_dir) if processed_dir is not None else PROCESSED_DIR) / "boundary.geojson"
     if boundary_path.exists():
         boundary = gpd.read_file(boundary_path).to_crs(4326)
         folium.GeoJson(
@@ -618,6 +939,9 @@ def build_map(
                 ("land_use", "Землепользование"),
                 ("population", "Население, чел."),
                 ("area_accessibility", "Зональная доступность, мин"),
+                ("median_accessibility", "Медианная доступность (пешеходный), мин"),
+                ("median_accessibility_drive", "Медианная доступность (автомобильный), мин"),
+                ("median_accessibility_intermodal", "Медианная доступность (интермодальный), мин"),
                 ("fsi", "FSI"),
                 ("gsi", "GSI"),
                 ("l", "Этажность L"),
@@ -678,8 +1002,18 @@ def build_map(
         maximum,
         show=True,
         tooltip_field=None,
+        midpoint=None,
+        register=True,
+        control=True,
+        layer_registry=None,
     ):
-        colormap = LinearColormap(colors=colors, vmin=minimum, vmax=maximum)
+        if midpoint is not None and minimum < midpoint < maximum:
+            index = [minimum, midpoint, maximum]
+            colormap = LinearColormap(
+                colors=colors, index=index, vmin=minimum, vmax=maximum
+            )
+        else:
+            colormap = LinearColormap(colors=colors, vmin=minimum, vmax=maximum)
         tooltip_field = tooltip_field or field
         no_data_style = {
             "fillColor": "#000000",
@@ -711,6 +1045,7 @@ def build_map(
             geojson_data,
             name=name,
             show=show,
+            control=control,
             style_function=style_function,
             highlight_function=lambda feature: {
                 "weight": 1.8,
@@ -726,12 +1061,18 @@ def build_map(
             popup=make_popup(),
         )
         layer.add_to(map_object)
-        legend_layers.append((name, layer.get_name()))
+        if register:
+            legend_layers.append((name, layer.get_name()))
+        if layer_registry is not None:
+            layer_registry[name] = layer.get_name()
         return colormap
 
-    numeric_provision = pd.to_numeric(frame.get("provision_strong"), errors="coerce").dropna()
+    numeric_provision = pd.to_numeric(
+        scale_source.get("provision_strong", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
     numeric_kindergarten = pd.to_numeric(
-        frame.get("kindergarten_provision_strong"), errors="coerce"
+        scale_source.get("kindergarten_provision_strong", pd.Series(dtype=float)),
+        errors="coerce",
     ).dropna()
     service_count_field = f"services_{scope}_count"
     service_density_field = f"services_{scope}_density"
@@ -740,19 +1081,24 @@ def build_map(
     service_count_15_field = f"{scope}_service_count_15min"
     if scope in ("social", "consumer"):
         numeric_services = pd.to_numeric(
-            frame.get(service_count_field), errors="coerce"
+            scale_source.get(service_count_field, pd.Series(dtype=float)),
+            errors="coerce",
         ).dropna()
         numeric_service_density = pd.to_numeric(
-            frame.get(service_density_field), errors="coerce"
+            scale_source.get(service_density_field, pd.Series(dtype=float)),
+            errors="coerce",
         ).dropna()
         numeric_diversity = pd.to_numeric(
-            frame.get(service_diversity_field), errors="coerce"
+            scale_source.get(service_diversity_field, pd.Series(dtype=float)),
+            errors="coerce",
         ).dropna()
         numeric_service_access = pd.to_numeric(
-            frame.get(service_access_field), errors="coerce"
+            scale_source.get(service_access_field, pd.Series(dtype=float)),
+            errors="coerce",
         ).dropna()
         numeric_service_count_15 = pd.to_numeric(
-            frame.get(service_count_15_field), errors="coerce"
+            scale_source.get(service_count_15_field, pd.Series(dtype=float)),
+            errors="coerce",
         ).dropna()
     else:
         numeric_services = pd.Series(dtype=float)
@@ -760,15 +1106,31 @@ def build_map(
         numeric_diversity = pd.Series(dtype=float)
         numeric_service_access = pd.Series(dtype=float)
         numeric_service_count_15 = pd.Series(dtype=float)
-    numeric_area = pd.to_numeric(frame.get("area_accessibility"), errors="coerce").dropna()
-    numeric_population = pd.to_numeric(frame.get("population"), errors="coerce").dropna()
-    numeric_demand = pd.to_numeric(frame.get("demand"), errors="coerce").dropna()
-    numeric_fsi = pd.to_numeric(frame.get("fsi"), errors="coerce").dropna()
-    numeric_gsi = pd.to_numeric(frame.get("gsi"), errors="coerce").dropna()
-    numeric_l = pd.to_numeric(frame.get("l"), errors="coerce").dropna()
-    numeric_mxi = pd.to_numeric(frame.get("mxi"), errors="coerce").dropna()
+    numeric_area = pd.to_numeric(
+        scale_source.get("area_accessibility", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    numeric_population = pd.to_numeric(
+        scale_source.get("population", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    numeric_demand = pd.to_numeric(
+        scale_source.get("demand", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    numeric_fsi = pd.to_numeric(
+        scale_source.get("fsi", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    numeric_gsi = pd.to_numeric(
+        scale_source.get("gsi", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    numeric_l = pd.to_numeric(
+        scale_source.get("l", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
+    numeric_mxi = pd.to_numeric(
+        scale_source.get("mxi", pd.Series(dtype=float)), errors="coerce"
+    ).dropna()
     numeric_osr = (
-        pd.to_numeric(frame.get("osr"), errors="coerce")
+        pd.to_numeric(
+            scale_source.get("osr", pd.Series(dtype=float)), errors="coerce"
+        )
         .replace([np.inf, -np.inf], np.nan)
         .dropna()
     )
@@ -909,6 +1271,7 @@ def build_map(
             0.0,
             float(numeric_service_access.max()),
             show=scope == "consumer",
+            midpoint=ACCESS_BREAK_MIN,
         )
         legends.append(
             legend_card(
@@ -918,6 +1281,8 @@ def build_map(
                     0.0,
                     float(numeric_service_access.max()),
                     "Ближайший объект, мин",
+                    midpoint=ACCESS_BREAK_MIN,
+                    midpoint_label=ACCESS_BREAK_LABEL,
                 ),
                 scope == "consumer",
             )
@@ -953,15 +1318,26 @@ def build_map(
         else []
     )
     for field, name, label, colors in group_layers:
-        values = pd.to_numeric(frame.get(field), errors="coerce").dropna()
+        values = pd.to_numeric(
+            scale_source.get(field, pd.Series(dtype=float)), errors="coerce"
+        ).dropna()
         if not len(values):
             continue
         maximum = max(float(values.max()), 1.0)
-        add_choropleth(field, name, label, colors, 0.0, maximum, show=False)
+        add_choropleth(
+            field, name, label, colors, 0.0, maximum, show=False, midpoint=ACCESS_BREAK_MIN
+        )
         legends.append(
             legend_card(
                 name,
-                gradient_legend(colors, 0.0, maximum, label),
+                gradient_legend(
+                    colors,
+                    0.0,
+                    maximum,
+                    label,
+                    midpoint=ACCESS_BREAK_MIN,
+                    midpoint_label=ACCESS_BREAK_LABEL,
+                ),
                 False,
             )
         )
@@ -1119,9 +1495,14 @@ def build_map(
     def add_categorical(field, name, title, show=False):
         if field not in frame.columns:
             return
+        category_source = (
+            scale_source[field]
+            if field in scale_source.columns
+            else frame[field]
+        )
         categories = [
             value
-            for value in frame[field].dropna().unique().tolist()
+            for value in category_source.dropna().unique().tolist()
             if str(value).strip()
         ]
         categories = sorted(categories, key=lambda value: str(value))
@@ -1170,6 +1551,29 @@ def build_map(
         add_categorical("land_use", "Землепользование", "Землепользование", show=True)
         add_categorical("spacematrix_morphotype", "Морфотипы Spacematrix", "Морфотипы Spacematrix")
         add_categorical("strelka_morphotype", "Морфотипы Strelka", "Морфотипы Strelka")
+
+    median_layer_vars = {}
+    if scope == "common" and median_meta:
+        median_registry = {}
+        for mode, info in median_meta.items():
+            add_choropleth(
+                info["field"],
+                f"median-{mode}",
+                f"Медианная доступность ({info['label'].lower()}), мин",
+                MEDIAN_COLORS,
+                info["min"],
+                info["max"],
+                show=False,
+                register=False,
+                control=False,
+                layer_registry=median_registry,
+            )
+        median_layer_vars = {
+            mode: median_registry[f"median-{mode}"]
+            for mode in median_meta
+            if f"median-{mode}" in median_registry
+        }
+        legends.append(median_control_card(median_meta, map_id))
 
     if scope == "social":
         schools_group = folium.FeatureGroup(name="Школы", show=True)
@@ -1280,6 +1684,10 @@ def build_map(
         "window.addEventListener('load', function () {\n"
         f"  var mapObject = window[{json.dumps(map_variable)}];\n"
         "  if (!mapObject) { return; }\n"
+        "  window.addEventListener('message', function (event) {\n"
+        "    var data = event.data || {};\n"
+        "    if (data.type === 'scenario-resize') { mapObject.invalidateSize(); }\n"
+        "  });\n"
         "  var legendLayers = {\n"
         f"{legend_map_js}\n"
         "  };\n"
@@ -1298,20 +1706,58 @@ def build_map(
         "});\n"
         "</script>"
     )
+    median_map_script = ""
+    if scope == "common" and median_layer_vars:
+        median_layers_js = ", ".join(
+            f"{json.dumps(mode)}: window[{json.dumps(variable)}]"
+            for mode, variable in median_layer_vars.items()
+        )
+        median_map_script = """
+<script>
+(function () {
+  var mapObject = window[__MAP__];
+  if (!mapObject) { return; }
+  var medianLayers = {__LAYERS__};
+  function applyMedian(enabled, mode) {
+    for (var key in medianLayers) {
+      var layer = medianLayers[key];
+      if (layer && mapObject.hasLayer(layer)) { mapObject.removeLayer(layer); }
+    }
+    if (!enabled) { return; }
+    if (medianLayers[mode]) { mapObject.addLayer(medianLayers[mode]); }
+  }
+  window.addEventListener('message', function (event) {
+    var data = event.data || {};
+    if (data.type !== 'median-control') { return; }
+    applyMedian(!!data.enabled, data.mode);
+  });
+  applyMedian(false, null);
+})();
+</script>
+""".replace("__MAP__", json.dumps(map_variable)).replace("__LAYERS__", median_layers_js)
+    scripts = legend_script + median_map_script
     map_full = map_object.get_root().render()
     if "</html>" in map_full:
-        map_full = map_full.replace("</html>", legend_script + "\n</html>", 1)
+        map_full = map_full.replace("</html>", scripts + "\n</html>", 1)
     else:
-        map_full += legend_script
+        map_full += scripts
     map_html = (
-        f'<iframe srcdoc="{html.escape(map_full)}" width="100%" height="100%" '
-        'style="border:0;" allowfullscreen></iframe>'
+        f'<iframe id="map-frame-{html.escape(map_id)}" srcdoc="{html.escape(map_full)}" '
+        'width="100%" height="100%" style="border:0;" allowfullscreen></iframe>'
     )
     return map_html, "\n".join(legends)
 
 
-def main():
-    frame = load_metrics()
+def render_scenario(
+    scenario: str = "before",
+    scale_frame=None,
+    median_meta_override=None,
+):
+    global PROCESSED_DIR, RESULTS_DIR
+    results_dir, processed_dir = SCENARIO_DIRS[scenario]
+    PROCESSED_DIR, RESULTS_DIR = processed_dir, results_dir
+
+    frame = load_metrics(results_dir, processed_dir)
     schools_gdf = None
     schools_path = PROCESSED_DIR / "schools.geojson"
     if schools_path.exists():
@@ -1332,25 +1778,34 @@ def main():
         schools_gdf,
         kindergartens_gdf,
         scope="social",
-        map_id="social",
+        map_id=f"social-{scenario}",
         buildings_gdf=buildings_gdf,
+        scale_frame=scale_frame,
+        processed_dir=processed_dir,
     )
     consumer_map_html, consumer_legends_html = build_map(
         frame,
         None,
         None,
         scope="consumer",
-        map_id="consumer",
+        map_id=f"consumer-{scenario}",
         buildings_gdf=buildings_gdf,
+        scale_frame=scale_frame,
+        processed_dir=processed_dir,
     )
+    median_meta = median_meta_override or median_mode_meta(frame)
     common_map_html, common_legends_html = build_map(
         frame,
         None,
         None,
         scope="common",
-        map_id="common",
+        map_id=f"common-{scenario}",
         buildings_gdf=buildings_gdf,
+        median_meta=median_meta,
+        scale_frame=scale_frame,
+        processed_dir=processed_dir,
     )
+    median_script = median_control_script(median_meta, f"common-{scenario}")
     charts_html = make_charts(frame)
 
     population = pd.to_numeric(frame.get("population"), errors="coerce").fillna(0).sum()
@@ -1496,6 +1951,9 @@ def main():
         "kindergarten_provision_strong": "Обеспеченность детсадами, 0–1",
         "kindergarten_provision_weak": "Обеспеченность детсадами (слабая), 0–1",
         "area_accessibility": "Зональная доступность, мин",
+        "median_accessibility": "Медианная доступность (пешеходный), мин",
+        "median_accessibility_drive": "Медианная доступность (автомобильный), мин",
+        "median_accessibility_intermodal": "Медианная доступность (интермодальный), мин",
         "services_social_count": "Социальных сервисов, объектов",
         "services_social_density": "Плотность социальных сервисов",
         "services_social_diversity": "Разнообразие социальных сервисов",
@@ -1517,7 +1975,12 @@ def main():
         if count_column in frame.columns:
             full_labels[count_column] = f"{label}: объектов в 15 мин"
     full_columns = [column for column in full_labels if column in frame.columns]
-    full_table = render_table(frame, columns=full_columns, labels=full_labels, table_id="metricsTable")
+    full_table = render_table(
+        frame,
+        columns=full_columns,
+        labels=full_labels,
+        table_id=f"metricsTable-{scenario}",
+    )
 
     land_summary = frame.copy()
     land_summary["land_use"] = land_summary["land_use"].fillna("не назначено")
@@ -1811,13 +2274,18 @@ def main():
     ]
     conclusions_html = "<ul>" + "".join(f"<li>{html.escape(item)}</li>" for item in conclusions) + "</ul>"
 
-    sources_html = """
+    source_name = (
+        "«Ивангородское городское поселение»"
+        if scenario == "before"
+        else "«предложение» (Основа + Сервисы)"
+    )
+    sources_html = f"""
 <ul>
-  <li>Готовые векторные слои «Ивангородское городское поселение»: blocks, building, landuse, roads, railways, river, water и папка «сервисы».</li>
+  <li>Готовые векторные слои {html.escape(source_name)}: blocks, building, landuse, roads, railways, river, water и папка «сервисы».</li>
   <li>BlocksNet 1.0.0a9 и пример <code>examples/pipeline.ipynb</code>: https://github.com/aimclub/blocksnet</li>
   <li>IduEdu 0.4.1 для матрицы доступности: https://github.com/DDonnyy/IduEdu</li>
   <li>Подложка карты — Esri World Dark Gray Canvas, © Esri, HERE, Garmin и © OpenStreetMap contributors: https://www.esri.com/</li>
-  <li>Дашборд собран из сохранённых файлов <code>results/</code> и <code>data/processed/</code>.</li>
+  <li>Дашборд собран из сохранённых файлов <code>results/</code> и <code>data/processed/</code> для сценария {html.escape(SCENARIO_LABELS[scenario])}.</li>
 </ul>
 """
 
@@ -1861,6 +2329,103 @@ def main():
     if validation_path.exists():
         validation = pd.read_csv(validation_path)
         validation_table = render_table(validation)
+
+    return dict(locals())
+
+
+def _map_block(scope: str, data: dict) -> str:
+    return (
+        '<div class="map-layout">'
+        f'<div class="map">{data[f"{scope}_map_html"]}</div>'
+        '<aside class="legend-column">'
+        "<h3>Легенда</h3>"
+        '<p class="hint">Включите слой в правом верхнем углу карты — его легенда появится здесь.</p>'
+        f'<div class="legend-grid">{data[f"{scope}_legends_html"]}</div>'
+        "</aside>"
+        "</div>"
+    )
+
+
+def _kpi_pairs_html(before_items, after_items) -> str:
+    cards = []
+    for before_item, after_item in zip(before_items, after_items):
+        title, before_value, before_note, _ = before_item
+        _, after_value, after_note, _ = after_item
+        note = before_note if before_note == after_note else f"До: {before_note}. После: {after_note}"
+        cards.append(
+            '<div class="kpi-card">'
+            f'<div class="kpi-title">{html.escape(title)}</div>'
+            '<div class="kpi-pair">'
+            f'<span class="kpi-before" data-kpi-value="before">{html.escape(before_value)}</span>'
+            '<span class="kpi-arrow">→</span>'
+            f'<span class="kpi-after" data-kpi-value="after">{html.escape(after_value)}</span>'
+            "</div>"
+            f'<div class="kpi-note">{html.escape(note)}</div>'
+            "</div>"
+        )
+    return "\n".join(cards)
+
+
+def build_page(before: dict, after: dict):
+    kpi_html = _kpi_pairs_html(before["kpi_items"], after["kpi_items"])
+
+    map_social = scenario_switch("social") + scenario_panels(
+        _map_block("social", before), _map_block("social", after)
+    )
+    map_consumer = scenario_switch("consumer") + scenario_panels(
+        _map_block("consumer", before), _map_block("consumer", after)
+    )
+    map_common = scenario_switch("common") + scenario_panels(
+        _map_block("common", before), _map_block("common", after)
+    )
+
+    charts = scenario_panels(before["charts_html"], after["charts_html"])
+    table = scenario_panels(before["full_table"], after["full_table"])
+    provision_table = scenario_panels(
+        before["provision_table"], after["provision_table"]
+    )
+    links_table = scenario_panels(before["links_table"], after["links_table"])
+    kindergarten_provision_table = scenario_panels(
+        before["kindergarten_provision_table"],
+        after["kindergarten_provision_table"],
+    )
+    kindergarten_links_table = scenario_panels(
+        before["kindergarten_links_table"], after["kindergarten_links_table"]
+    )
+    clusters_table = scenario_panels(
+        before["clusters_table"], after["clusters_table"]
+    )
+    accessibility_table = scenario_panels(
+        before["accessibility_html"], after["accessibility_html"]
+    )
+    schools_table = scenario_panels(
+        before["schools_table_html"], after["schools_table_html"]
+    )
+    kindergartens_table = scenario_panels(
+        before["kindergartens_table_html"], after["kindergartens_table_html"]
+    )
+    services_table = scenario_panels(
+        before["services_table_html"], after["services_table_html"]
+    )
+    service_groups_table = scenario_panels(
+        before["service_groups_table_html"], after["service_groups_table_html"]
+    )
+    service_group_access = scenario_panels(
+        before["service_group_access_html"], after["service_group_access_html"]
+    )
+    completeness = scenario_panels(
+        before["completeness_table"], after["completeness_table"]
+    )
+    conclusions = scenario_panels(
+        before["conclusions_html"], after["conclusions_html"]
+    )
+    limitations = scenario_panels(
+        before["limitations_html"], after["limitations_html"]
+    )
+    validation = scenario_panels(
+        before["validation_table"], after["validation_table"]
+    )
+    median_script = before["median_script"] + after["median_script"]
 
     template = Template(
         """<!doctype html>
@@ -1972,7 +2537,12 @@ h3 { margin-bottom: 6px; }
 .legend { margin: 0; }
 .legend-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .gradient { height: 10px; border-radius: 3px; }
-.legend-range { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 3px; }
+.legend-range { position: relative; display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 3px; }
+.legend-mid { position: absolute; transform: translateX(-50%); color: var(--muted); font-size: 11px; white-space: nowrap; }
+.median-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; margin-bottom: 7px; }
+.mode-switch { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 7px; }
+.mode-switch button { font-size: 11.5px; padding: 3px 9px; border: 1px solid var(--line); background: #fff; color: var(--muted); border-radius: 999px; cursor: pointer; }
+.mode-switch button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 .legend-rows { display: grid; grid-template-columns: 1fr; gap: 0; }
 .legend-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; font-size: 12px; }
 .legend-note { margin: 7px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
@@ -2042,12 +2612,31 @@ input[type="search"] {
 }
 footer { color: var(--muted); text-align: center; padding: 18px; font-size: 12px; }
 code { background: #eef2f6; padding: 1px 4px; border-radius: 4px; }
+.scenario-global { display: flex; align-items: center; gap: 10px; margin: 12px 0; }
+.scenario-toolbar { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; }
+.scenario-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.scenario-switch { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; background: #fff; }
+.scenario-switch button { border: 0; background: transparent; color: var(--muted); padding: 6px 14px; cursor: pointer; font: inherit; font-size: 13px; }
+.scenario-switch button.active { background: var(--accent); color: #fff; }
+.scenario-panel[hidden] { display: none; }
+.kpi-pair { display: flex; align-items: baseline; gap: 8px; font-size: 22px; font-weight: 700; margin: 2px 0 4px; flex-wrap: wrap; }
+.kpi-before { color: var(--muted); }
+.kpi-arrow { color: var(--muted); font-size: 16px; }
+.kpi-after { color: var(--accent); }
+.kpi-before.active, .kpi-after.active { text-decoration: underline; text-underline-offset: 3px; }
 </style>
 </head>
 <body>
 <header>
   <h1>$title</h1>
   <p>$subtitle</p>
+  <div class="scenario-global">
+    <span class="scenario-label">Сценарий:</span>
+    <div class="scenario-switch" data-scenario-switch="global" role="group">
+      <button type="button" data-scenario="before">До</button>
+      <button type="button" data-scenario="after" class="active">После</button>
+    </div>
+  </div>
   <p><span class="badge badge-estimate">оценка</span> — значение получено моделью или допущением, а не взято из исходных данных.</p>
 </header>
 <main>
@@ -2058,49 +2647,28 @@ code { background: #eef2f6; padding: 1px 4px; border-radius: 4px; }
   <section>
     <h2>Карта социальной инфраструктуры</h2>
     <p class="hint">Образование, здравоохранение, социальная сфера, культура и рекреация, а также школы и детские сады. Плотность, этажность, морфотипы и другие общие показатели вынесены на отдельную карту.</p>
-    <div class="map-layout">
-      <div class="map">$map_social</div>
-      <aside class="legend-column">
-        <h3>Легенда</h3>
-        <p class="hint">Включите слой в правом верхнем углу карты — его легенда появится здесь.</p>
-        <div class="legend-grid">$legends_social</div>
-      </aside>
-    </div>
+    $map_social
   </section>
   <section>
     <h2>Карта торговли, общепита, туризма и услуг</h2>
-    <p class="hint">Коммерческая и бытовая сфера: торговля, общепит, туризм, услуги и транспорт. Слои доступности по группам включены в переключатель карты.</p>
-    <div class="map-layout">
-      <div class="map">$map_consumer</div>
-      <aside class="legend-column">
-        <h3>Легенда</h3>
-        <p class="hint">Включите слой в правом верхнем углу карты — его легенда появится здесь.</p>
-        <div class="legend-grid">$legends_consumer</div>
-      </aside>
-    </div>
+    <p class="hint">Коммерческая и бытовая сфера: торговля, общепит, туризм, услуги и транспорт, а также доступность достопримечательностей, памятников и музеев. Слои доступности по группам включены в переключатель карты.</p>
+    $map_consumer
   </section>
   <section>
     <h2>Карта общих показателей кварталов</h2>
     <p class="hint">Плотность, этажность, смешанность, морфотипы, землепользование, население и зональная доступность. Эти слои не дублируются на картах сервисов.</p>
-    <div class="map-layout">
-      <div class="map">$map_common</div>
-      <aside class="legend-column">
-        <h3>Легенда</h3>
-        <p class="hint">Включите слой в правом верхнем углу карты — его легенда появится здесь.</p>
-        <div class="legend-grid">$legends_common</div>
-      </aside>
-    </div>
+    $map_common
   </section>
   <section>
     <h2>Графики</h2>
-    <div class="charts">$charts</div>
+    $charts
   </section>
   <section class="table-section">
     <details class="table-disclosure">
       <summary>
         <span class="disclosure-heading">
           <h2>Полная таблица показателей</h2>
-          <p class="hint">Все $blocks_count кварталов и все показатели pipeline. Начните вводить номер квартала или значение, чтобы отфильтровать строки.</p>
+          <p class="hint">Кварталов: $blocks_count. Показатели выбранного сценария; начните вводить номер квартала или значение, чтобы отфильтровать строки.</p>
         </span>
       </summary>
       <div class="table-disclosure-body">
@@ -2220,11 +2788,36 @@ code { background: #eef2f6; padding: 1px 4px; border-radius: 4px; }
 <footer>$footer</footer>
 <script>
 document.addEventListener("DOMContentLoaded", function () {
+  function setScenario(value) {
+    document.querySelectorAll("[data-scenario-panel]").forEach(function (panel) {
+      panel.hidden = panel.dataset.scenarioPanel !== value;
+    });
+    document.querySelectorAll("[data-scenario-switch] button").forEach(function (button) {
+      button.classList.toggle("active", button.dataset.scenario === value);
+    });
+    document.querySelectorAll("[data-kpi-value]").forEach(function (element) {
+      element.classList.toggle("active", element.dataset.kpiValue === value);
+    });
+    requestAnimationFrame(function () {
+      document.querySelectorAll("[data-scenario-panel]:not([hidden]) iframe").forEach(function (frame) {
+        try {
+          frame.contentWindow.postMessage({ type: "scenario-resize" }, "*");
+        } catch (error) {}
+      });
+    });
+  }
+  document.querySelectorAll("[data-scenario-switch] button").forEach(function (button) {
+    button.addEventListener("click", function () {
+      setScenario(button.dataset.scenario);
+    });
+  });
+  setScenario("after");
+
   var input = document.getElementById("tableSearch");
   if (input) {
     input.addEventListener("input", function () {
       var query = this.value.toLowerCase();
-      document.querySelectorAll("#metricsTable tbody tr").forEach(function (row) {
+      document.querySelectorAll('[data-scenario-panel]:not([hidden]) [id^="metricsTable-"] tbody tr').forEach(function (row) {
         row.style.display = row.innerText.toLowerCase().indexOf(query) === -1 ? "none" : "";
       });
     });
@@ -2235,53 +2828,84 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!data || data.type !== "legend-state") return;
     var active = data.active || [];
     document.querySelectorAll(".legend-card").forEach(function (card) {
+      if (card.dataset.persistent === "1") { card.style.display = ""; return; }
       if (data.map && card.dataset.map !== data.map) return;
       card.style.display = active.indexOf(card.dataset.layer) !== -1 ? "" : "none";
     });
   });
 });
 </script>
+$median_script
 </body>
 </html>
 """
     )
 
     generated = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    before_count = len(before["frame"])
+    after_count = len(after["frame"])
     page = template.safe_substitute(
-        title="Ивангородское городское поселение: BlocksNet-дашборд",
-        subtitle="Учебный расчёт по готовым векторным слоям. Три карты — социальная и коммерческая сфера, общие показатели кварталов, графики и таблицы в одном HTML-файле.",
-        blocks_count=str(len(frame)),
-        matrix_size=str(len(frame)),
+        title="Ивангородское городское поселение: BlocksNet-дашборд «До / После»",
+        subtitle="Сравнение текущей ситуации и предложения: карты, KPI «было → стало», графики и таблицы. Переключатель сценария меняет весь дашборд.",
+        blocks_count=f"{before_count} / {after_count}",
+        matrix_size=f"{before_count}×{before_count} / {after_count}×{after_count}",
         kpi=kpi_html,
-        map_social=social_map_html,
-        legends_social=social_legends_html,
-        map_consumer=consumer_map_html,
-        legends_consumer=consumer_legends_html,
-        map_common=common_map_html,
-        legends_common=common_legends_html,
-        charts=charts_html,
-        table=full_table,
+        map_social=map_social,
+        legends_social="",
+        map_consumer=map_consumer,
+        legends_consumer="",
+        map_common=map_common,
+        legends_common="",
+        median_script=median_script,
+        charts=charts,
+        table=table,
         provision_table=provision_table,
         links_table=links_table,
         kindergarten_provision_table=kindergarten_provision_table,
         kindergarten_links_table=kindergarten_links_table,
         clusters_table=clusters_table,
-        accessibility_table=accessibility_html,
-        schools_table=schools_table_html,
-        kindergartens_table=kindergartens_table_html,
-        services_table=services_table_html,
-        service_groups_table=service_groups_table_html,
-        service_group_access=service_group_access_html,
-        completeness=completeness_table,
-        conclusions=conclusions_html,
-        sources=sources_html,
-        units=units_table,
-        limitations=limitations_html,
-        validation=validation_table,
+        accessibility_table=accessibility_table,
+        schools_table=schools_table,
+        kindergartens_table=kindergartens_table,
+        services_table=services_table,
+        service_groups_table=service_groups_table,
+        service_group_access=service_group_access,
+        completeness=completeness,
+        conclusions=conclusions,
+        sources=after["sources_html"],
+        units=after["units_table"],
+        limitations=limitations,
+        validation=validation,
         footer=f"Собрано {generated}. Подложка карты: Esri World Dark Gray Canvas, © Esri, HERE, Garmin, © OpenStreetMap contributors.",
     )
     OUTPUT_PATH.write_text(page, encoding="utf-8")
     print(f"Дашборд сохранён: {OUTPUT_PATH}")
+
+
+def _load_scenario_frame(scenario: str):
+    results_dir, processed_dir = SCENARIO_DIRS[scenario]
+    return load_metrics(results_dir, processed_dir)
+
+
+def main():
+    if not scenario_available("after"):
+        raise FileNotFoundError(
+            "Нет результатов сценария «После». Сначала выполните: "
+            "python pipeline.py --both"
+        )
+    before_frame = _load_scenario_frame("before")
+    after_frame = _load_scenario_frame("after")
+    combined = pd.concat([before_frame, after_frame], ignore_index=True)
+    median_before, median_after = merge_median_meta(
+        median_mode_meta(before_frame), median_mode_meta(after_frame)
+    )
+    before = render_scenario(
+        "before", scale_frame=combined, median_meta_override=median_before
+    )
+    after = render_scenario(
+        "after", scale_frame=combined, median_meta_override=median_after
+    )
+    build_page(before, after)
 
 
 if __name__ == "__main__":

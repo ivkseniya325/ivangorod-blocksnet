@@ -5,6 +5,7 @@ import math
 import pickle
 import sys
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 
 import geopandas as gpd
@@ -22,7 +23,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 from blocksnet.analysis.diversity.shannon import shannon_diversity
 from blocksnet.analysis.indicators import calculate_density_indicators
 from blocksnet.analysis.morphotypes import get_spacematrix_morphotypes, get_strelka_morphotypes
-from blocksnet.analysis.network.accessibility import area_accessibility
+from blocksnet.analysis.network.accessibility import area_accessibility, median_accessibility
 from blocksnet.analysis.provision import competitive_provision
 from blocksnet.analysis.services.count import services_count
 from blocksnet.analysis.services.density import services_density
@@ -39,8 +40,14 @@ from blocksnet.relations import (
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 INPUT_ROOT = DATA_DIR / "input"
-PROCESSED_DIR = DATA_DIR / "processed"
-RESULTS_DIR = ROOT / "results"
+PROCESSED_ROOT = DATA_DIR / "processed"
+RESULTS_ROOT = ROOT / "results"
+PROCESSED_DIR = PROCESSED_ROOT
+RESULTS_DIR = RESULTS_ROOT
+
+SCENARIO_LABELS = {"before": "До", "after": "После"}
+SCENARIO_ORDER = ("before", "after")
+PROPOSAL_DIR = INPUT_ROOT / "предложение"
 
 WALK_SPEED_M_PER_MIN = 5_000 / 60
 DEFAULT_WORK_CRS = 32635
@@ -49,6 +56,7 @@ LAND_USE_RULES = {
     "Индивидуальные жилые дома": LandUse.RESIDENTIAL,
     "Малоэтажные многоквартирные дома": LandUse.RESIDENTIAL,
     "Сренеэтажные жилые дома": LandUse.RESIDENTIAL,
+    "Среднеэтажные жилые дома": LandUse.RESIDENTIAL,
     "Многоэтажные жилые дома": LandUse.RESIDENTIAL,
     "Зона исторической застройки": LandUse.RESIDENTIAL,
     "Многофункциональная общественно-деловая зона": LandUse.BUSINESS,
@@ -182,6 +190,10 @@ SERVICE_GROUP_SLUGS = {
 }
 SERVICE_ACCESS_THRESHOLD_MIN = 15
 
+EXTRA_ACCESS_LAYERS = {
+    "attractions": ("historic", "museum", "religion"),
+}
+
 PROVISION_COLUMNS = [
     "demand",
     "demand_left",
@@ -205,18 +217,104 @@ BUILDING_COLUMNS = [
 ]
 
 
-def resolve_paths() -> dict[str, Path]:
-    candidates = sorted(INPUT_ROOT.rglob("boundary.geojson"))
-    if not candidates:
-        raise FileNotFoundError(f"Не найден boundary.geojson внутри {INPUT_ROOT}")
-    territory_dir = next(
-        (path.parent for path in candidates if (path.parent / "blocks.geojson").exists()),
-        candidates[0].parent,
-    )
-    services_dir = next(
-        (path.parent for path in territory_dir.rglob("school.geojson")),
-        territory_dir / "сервисы",
-    )
+def _find_child(parent: Path, name: str) -> Path | None:
+    if not parent.exists():
+        return None
+    target = name.casefold()
+    for child in parent.iterdir():
+        if child.is_dir() and child.name.casefold() == target:
+            return child
+    return None
+
+
+def _proposal_root() -> Path:
+    return _find_child(INPUT_ROOT, "предложение") or PROPOSAL_DIR
+
+
+def _find_services_dir(territory_dir: Path) -> Path | None:
+    direct = _find_child(territory_dir, "сервисы")
+    if direct is not None and any(direct.glob("*.geojson")):
+        return direct
+    return next((path.parent for path in territory_dir.rglob("school.geojson")), None)
+
+
+def scenario_output_dirs(scenario: str) -> tuple[Path, Path]:
+    if scenario == "before":
+        return PROCESSED_ROOT, RESULTS_ROOT
+    if scenario == "after":
+        return PROCESSED_ROOT / "after", RESULTS_ROOT / "after"
+    raise ValueError(f"Неизвестный сценарий: {scenario}")
+
+
+@contextmanager
+def output_context(scenario: str):
+    global PROCESSED_DIR, RESULTS_DIR
+    processed_dir, results_dir = scenario_output_dirs(scenario)
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    previous = (PROCESSED_DIR, RESULTS_DIR)
+    PROCESSED_DIR, RESULTS_DIR = processed_dir, results_dir
+    try:
+        yield processed_dir, results_dir
+    finally:
+        PROCESSED_DIR, RESULTS_DIR = previous
+
+
+def resolve_paths(scenario: str = "before") -> dict[str, Path | str]:
+    if scenario == "before":
+        proposal_resolved = _proposal_root().resolve()
+        candidates = sorted(INPUT_ROOT.rglob("boundary.geojson"))
+        likely = []
+        for path in candidates:
+            parent = path.parent
+            try:
+                parent.resolve().relative_to(proposal_resolved)
+            except ValueError:
+                pass
+            else:
+                continue
+            if (parent / "blocks.geojson").exists():
+                likely.append(parent)
+        if not likely:
+            raise FileNotFoundError(
+                f"Не найден базовый набор слоёв внутри {INPUT_ROOT}"
+            )
+        territory_dir = likely[0]
+        services_dir = _find_services_dir(territory_dir)
+        if services_dir is None:
+            raise FileNotFoundError(
+                f"Не найдена папка сервисов в {territory_dir}"
+            )
+    elif scenario == "after":
+        proposal_root = _proposal_root()
+        if not proposal_root.exists():
+            raise FileNotFoundError(
+                f"Не найдена папка предложения: {proposal_root}"
+            )
+        territory_dir = _find_child(proposal_root, "Основа")
+        if territory_dir is None:
+            territory_dir = next(
+                (
+                    path.parent
+                    for path in proposal_root.rglob("boundary.geojson")
+                    if (path.parent / "blocks.geojson").exists()
+                ),
+                None,
+            )
+        if territory_dir is None:
+            raise FileNotFoundError(
+                f"Не найдена папка 'Основа' с blocks.geojson в {proposal_root}"
+            )
+        services_dir = _find_child(proposal_root, "Сервисы")
+        if services_dir is None:
+            services_dir = _find_services_dir(proposal_root)
+        if services_dir is None:
+            raise FileNotFoundError(
+                f"Не найдена папка 'Сервисы' в {proposal_root}"
+            )
+    else:
+        raise ValueError(f"Неизвестный сценарий: {scenario}")
+
     for name in ("blocks.geojson", "building.geojson", "landuse.geojson", "roads.geojson"):
         path = territory_dir / name
         if not path.exists():
@@ -224,10 +322,8 @@ def resolve_paths() -> dict[str, Path]:
     if not services_dir.exists():
         raise FileNotFoundError(f"Не найдена папка сервисов: {services_dir}")
 
-    for folder in (PROCESSED_DIR, RESULTS_DIR):
-        folder.mkdir(parents=True, exist_ok=True)
-
     return {
+        "scenario": scenario,
         "territory": territory_dir,
         "services": services_dir,
         "boundary": territory_dir / "boundary.geojson",
@@ -669,36 +765,55 @@ def build_roads_graph(roads: gpd.GeoDataFrame, work_crs: int) -> nx.DiGraph:
 
 
 def save_graph(graph: nx.DiGraph, prefix: str = "graph_walk") -> None:
-    with open(PROCESSED_DIR / f"{prefix}.pickle", "wb") as file:
-        pickle.dump(graph, file)
+    for suffix in (".pickle", ".pkl"):
+        with open(PROCESSED_DIR / f"{prefix}{suffix}", "wb") as file:
+            pickle.dump(graph, file)
     nodes_gdf, edges_gdf = accessibility_graph_to_gdfs(graph)
     save_geojson(nodes_gdf, PROCESSED_DIR / f"{prefix}_nodes.geojson")
     save_geojson(edges_gdf, PROCESSED_DIR / f"{prefix}_edges.geojson")
 
 
-def build_osm_graph(boundary_4326: gpd.GeoDataFrame) -> nx.Graph | None:
+GRAPH_MODE_LABELS = {
+    "walk": "пешеходный",
+    "drive": "автомобильный",
+    "intermodal": "интермодальный",
+}
+
+
+def build_osm_graph(boundary_4326: gpd.GeoDataFrame, mode: str = "walk") -> nx.Graph | None:
+    label = GRAPH_MODE_LABELS.get(mode, mode)
+    prefix = "graph_walk_osm" if mode == "walk" else f"graph_{mode}"
     try:
         import iduedu as ie
 
-        print("Строю дополнительный пешеходный граф из OSM...")
-        graph = ie.get_walk_graph(
-            polygon=boundary_4326.union_all(),
-            walk_speed=WALK_SPEED_M_PER_MIN,
-        )
+        print(f"Строю {label} граф из OSM...")
+        polygon = boundary_4326.union_all()
+        if mode == "walk":
+            graph = ie.get_walk_graph(polygon=polygon, walk_speed=WALK_SPEED_M_PER_MIN)
+        elif mode == "drive":
+            graph = ie.get_drive_graph(polygon=polygon)
+        elif mode == "intermodal":
+            graph = ie.get_intermodal_graph(polygon=polygon, clip_by_bounds=True)
+        else:
+            raise ValueError(f"Неизвестный режим графа: {mode}")
         if graph.number_of_edges() == 0:
             raise RuntimeError("OSM вернул пустой граф")
         crs_value = graph.graph.get("crs", 4326)
         if not isinstance(crs_value, (int, np.integer)):
             crs_value = CRS.from_user_input(crs_value).to_epsg()
         graph.graph["crs"] = int(crs_value)
-        graph.graph["walk_speed"] = WALK_SPEED_M_PER_MIN
-        graph.graph["type"] = "walk"
+        if mode == "walk":
+            graph.graph["walk_speed"] = WALK_SPEED_M_PER_MIN
+        graph.graph["type"] = mode
         validate_accessibility_graph(graph)
-        save_graph(graph, "graph_walk_osm")
-        print(f"OSM-граф: узлов {graph.number_of_nodes():,}, рёбер {graph.number_of_edges():,}")
+        save_graph(graph, prefix)
+        print(
+            f"OSM-граф ({label}): узлов {graph.number_of_nodes():,}, "
+            f"рёбер {graph.number_of_edges():,}"
+        )
         return graph
     except Exception as exc:
-        print(f"OSM-граф не построен, продолжаю без него: {exc}")
+        print(f"OSM-граф ({label}) не построен, продолжаю без него: {exc}")
         return None
 
 
@@ -726,6 +841,7 @@ def calculate_matrix(
     acc_mx.index.name = "from_block_id"
     acc_mx.columns.name = "to_block_id"
     acc_mx.to_csv(RESULTS_DIR / output_name)
+    acc_mx.to_pickle((RESULTS_DIR / output_name).with_suffix(".pkl"))
 
     values = acc_mx.to_numpy()
     finite_mask = np.isfinite(values)
@@ -853,6 +969,20 @@ def calculate_service_group_accessibility(
             access_wide[count_columns].sum(axis=1) if count_columns else 0
         )
 
+    for slug, service_types in EXTRA_ACCESS_LAYERS.items():
+        subset = services[services["service_type"].isin(service_types)]
+        subset_nodes = sorted(set(subset["_node"]))
+        distances = (
+            nx.multi_source_dijkstra_path_length(
+                walk_graph, subset_nodes, weight="time_min"
+            )
+            if subset_nodes
+            else {}
+        )
+        access_wide[f"service_access_{slug}_min"] = [
+            float(distances.get(node, np.nan)) for node in block_nodes
+        ]
+
     all_nearest_columns = [
         f"service_access_{slug}_min"
         for slug in SERVICE_GROUP_SLUGS.values()
@@ -944,6 +1074,8 @@ def compute_metrics(
     services_metrics: pd.DataFrame,
     service_access: pd.DataFrame,
     acc_mx: pd.DataFrame,
+    accessibility_by_mode: dict[str, pd.DataFrame] | None = None,
+    scenario: str = "before",
 ) -> dict[str, pd.DataFrame | gpd.GeoDataFrame]:
     buildings_blocks = buildings_blocks.copy()
     buildings_blocks["site_area"] = buildings_blocks.area
@@ -977,6 +1109,19 @@ def compute_metrics(
     area_acc = area_accessibility(acc_mx, density_df[["site_area"]])
     area_acc.index.name = "block_id"
     area_acc.to_csv(RESULTS_DIR / "area_accessibility.csv", encoding="utf-8")
+
+    mode_matrices = accessibility_by_mode or {"walk": acc_mx}
+    median_frames = []
+    for mode, mode_mx in mode_matrices.items():
+        median_frame = median_accessibility(mode_mx)
+        median_frame.index.name = "block_id"
+        column = "median_accessibility" if mode == "walk" else f"median_accessibility_{mode}"
+        median_frames.append(
+            median_frame.rename(columns={"median_accessibility": column})
+        )
+    median_all = pd.concat(median_frames, axis=1)
+    median_all.index.name = "block_id"
+    median_all.to_csv(RESULTS_DIR / "median_accessibility.csv", encoding="utf-8")
 
     provision_school, school_links = _provision(
         buildings_blocks,
@@ -1056,10 +1201,12 @@ def compute_metrics(
     )
     metrics = metrics.join(kindergarten_provision, how="left")
     metrics = metrics.join(area_acc, how="left")
+    metrics = metrics.join(median_all, how="left")
     metrics = metrics.join(services_metrics, how="left")
     metrics = metrics.join(service_access, how="left")
 
     metrics["block_id"] = metrics.index.astype(int)
+    metrics["scenario"] = scenario
     metrics.index.name = "block_id"
 
     metrics_for_csv = metrics.drop(columns=["block_id"], errors="ignore").copy()
@@ -1084,6 +1231,7 @@ def compute_metrics(
         "provision_school": provision_school,
         "provision_kindergarten": provision_kindergarten,
         "area_accessibility": area_acc,
+        "median_accessibility": median_all,
         "service_access": service_access,
         "metrics": metrics,
     }
@@ -1199,6 +1347,26 @@ def validate_outputs(
     land_use_missing = int(metrics["land_use"].isna().sum()) if "land_use" in metrics.columns else len(metrics)
     check("Land use назначен большинству кварталов", land_use_missing < len(metrics) / 2, f"без land use: {land_use_missing}")
 
+    for mode, column in (
+        ("walk", "median_accessibility"),
+        ("drive", "median_accessibility_drive"),
+        ("intermodal", "median_accessibility_intermodal"),
+    ):
+        if column not in metrics.columns:
+            continue
+        median_values = (
+            pd.to_numeric(metrics[column], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+        )
+        check(
+            f"Медианная доступность ({mode}) рассчитана",
+            len(median_values) > 0 and (median_values >= 0).all(),
+            f"медиана {median_values.median():.1f} мин"
+            if len(median_values)
+            else "нет данных",
+        )
+
     expected_files = [
         PROCESSED_DIR / "boundary.geojson",
         PROCESSED_DIR / "blocks.geojson",
@@ -1208,8 +1376,11 @@ def validate_outputs(
         PROCESSED_DIR / "kindergartens_blocks.geojson",
         PROCESSED_DIR / "services_all.geojson",
         PROCESSED_DIR / "graph_walk.pickle",
+        PROCESSED_DIR / "graph_walk.pkl",
         RESULTS_DIR / "accessibility_matrix_walk_min.csv",
+        RESULTS_DIR / "accessibility_matrix_walk_min.pkl",
         RESULTS_DIR / "accessibility_summary_walk.csv",
+        RESULTS_DIR / "median_accessibility.csv",
         RESULTS_DIR / "service_group_accessibility.csv",
         RESULTS_DIR / "service_group_accessibility_wide.csv",
         RESULTS_DIR / "service_group_summary.csv",
@@ -1219,6 +1390,15 @@ def validate_outputs(
     ]
     for path in expected_files:
         check(f"Файл существует: {path.name}", path.exists(), str(path))
+
+    for mode in ("drive", "intermodal"):
+        if f"median_accessibility_{mode}" not in metrics.columns:
+            continue
+        for path in (
+            PROCESSED_DIR / f"graph_{mode}.pkl",
+            RESULTS_DIR / f"accessibility_matrix_{mode}_min.pkl",
+        ):
+            check(f"Файл существует: {path.name}", path.exists(), str(path))
 
     for path in (
         PROCESSED_DIR / "boundary.geojson",
@@ -1241,10 +1421,22 @@ def validate_outputs(
     return validation_df
 
 
-def run_pipeline(build_osm: bool = False) -> dict[str, object]:
-    paths = resolve_paths()
+def run_pipeline(
+    scenario: str = "before",
+    build_osm: bool = False,
+    build_modes: bool = False,
+) -> dict[str, object]:
+    global PROCESSED_DIR, RESULTS_DIR
+    paths = resolve_paths(scenario)
+    processed_dir, results_dir = scenario_output_dirs(scenario)
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    PROCESSED_DIR, RESULTS_DIR = processed_dir, results_dir
+
+    print(f"Сценарий: {SCENARIO_LABELS.get(scenario, scenario)} ({scenario})")
     print(f"Территория: {paths['territory']}")
     print(f"Сервисы: {paths['services']}")
+    print(f"Результаты: {results_dir}")
 
     inputs = load_inputs(paths)
     blocks = prepare_blocks(inputs["blocks_raw"], inputs["work_crs"])
@@ -1257,6 +1449,8 @@ def run_pipeline(build_osm: bool = False) -> dict[str, object]:
     graph = build_roads_graph(inputs["roads"], inputs["work_crs"])
     save_graph(graph, "graph_walk")
     acc_mx, accessibility_summary = calculate_matrix(blocks, graph)
+    mode_matrices: dict[str, pd.DataFrame] = {"walk": acc_mx}
+    mode_graphs: dict[str, nx.Graph] = {"walk": graph}
     service_access, service_access_summary, service_access_long = (
         calculate_service_group_accessibility(blocks, services_all, graph)
     )
@@ -1279,6 +1473,23 @@ def run_pipeline(build_osm: bool = False) -> dict[str, object]:
     else:
         osm_graph = None
 
+    if build_modes and scenario == "after":
+        print("Для сценария «После» пересчитывается только пешеходная доступность — режимы пропущены.")
+        build_modes = False
+
+    if build_modes:
+        for mode in ("drive", "intermodal"):
+            mode_graph = build_osm_graph(inputs["boundary_4326"], mode=mode)
+            if mode_graph is None:
+                continue
+            mode_graphs[mode] = mode_graph
+            mode_mx, _ = calculate_matrix(
+                blocks,
+                mode_graph,
+                output_name=f"accessibility_matrix_{mode}_min.csv",
+            )
+            mode_matrices[mode] = mode_mx
+
     computed = compute_metrics(
         blocks,
         blocks_land_use,
@@ -1288,6 +1499,8 @@ def run_pipeline(build_osm: bool = False) -> dict[str, object]:
         services_metrics,
         service_access,
         acc_mx,
+        accessibility_by_mode=mode_matrices,
+        scenario=scenario,
     )
     validation = validate_outputs(blocks, acc_mx, computed["metrics"], schools_blocks, kindergartens_blocks)
 
@@ -1307,6 +1520,7 @@ def run_pipeline(build_osm: bool = False) -> dict[str, object]:
     print(f"Проверок выполнено: {len(validation)}, провалено: {int((~validation['OK']).sum())}")
 
     return {
+        "scenario": scenario,
         "paths": paths,
         "blocks": blocks,
         "blocks_land_use": blocks_land_use,
@@ -1321,16 +1535,38 @@ def run_pipeline(build_osm: bool = False) -> dict[str, object]:
         "service_access_long": service_access_long,
         "graph": graph,
         "osm_graph": osm_graph,
+        "mode_graphs": mode_graphs,
         "acc_mx": acc_mx,
+        "mode_matrices": mode_matrices,
         "accessibility_summary": accessibility_summary,
         "validation": validation,
         **computed,
     }
 
 
+def run_all_scenarios(
+    build_osm: bool = False, build_modes: bool = False
+) -> dict[str, dict[str, object]]:
+    results = {
+        "before": run_pipeline(
+            scenario="before", build_osm=build_osm, build_modes=build_modes
+        )
+    }
+    results["after"] = run_pipeline(
+        scenario="after", build_osm=False, build_modes=False
+    )
+    return results
+
+
 def main() -> None:
     build_osm = "--osm" in sys.argv
-    run_pipeline(build_osm=build_osm)
+    build_modes = "--modes" in sys.argv
+    if "--both" in sys.argv:
+        run_all_scenarios(build_osm=build_osm, build_modes=build_modes)
+    elif "--after" in sys.argv:
+        run_pipeline(scenario="after", build_osm=build_osm, build_modes=build_modes)
+    else:
+        run_pipeline(scenario="before", build_osm=build_osm, build_modes=build_modes)
     if "--report" in sys.argv:
         import subprocess
 

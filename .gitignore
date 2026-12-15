@@ -17,10 +17,17 @@ htmlcov/
 
 # Кэш и временные данные
 data/cache/
+/cache/
 data/raw/
+graph_drive_*
+accessibility_*drive*.csv
 *.pickle
 *.pkl
 *.log
 *.tmp
 .DS_Store
 Thumbs.db
+
+# Локальные заметки
+состав дашборда.txt
+/КИГС, 2 курс - инструменты.xlsx

@@ -1,0 +1,12 @@
+cluster_id,l,fsi,mxi,l_interpretation,fsi_interpretation,mxi_interpretation,morphotype
+0,1.0,0.09206684880804016,0.0,low-rise,low-density,non-residential,low-rise low-density non-residential
+1,3.1008464919420478,0.38134225141005434,0.7999999999999999,mid-rise,low-density,residential,mid-rise low-density residential
+2,1.0,0.08848986231084696,0.7999998501854705,low-rise,low-density,residential,low-rise low-density residential
+3,5.974801297323811,0.9018304724561399,0.7485345704404327,mid-rise,low-density,residential,mid-rise low-density residential
+4,2.594372568382761,0.34750854740158177,0.0,low-rise,low-density,non-residential,low-rise low-density non-residential
+5,3.0,1.4313668803811244,0.0,mid-rise,,non-residential,mid-rise non-residential
+6,2.280233634148619,0.21678745215620793,0.7999998441917409,low-rise,low-density,residential,low-rise low-density residential
+7,1.501933427198046,0.18494882622962092,0.4758728195614645,low-rise,low-density,mixed-use,low-rise low-density mixed-use
+8,6.0,0.6730512096394097,0.8,high-mid-rise,low-density,residential,high-mid-rise low-density residential
+9,2.7232867070174525,0.34317050979599373,0.634577593129422,low-rise,low-density,residential,low-rise low-density residential
+10,1.0,0.07608630980725814,0.3663351726921246,low-rise,low-density,mixed-use,low-rise low-density mixed-use
